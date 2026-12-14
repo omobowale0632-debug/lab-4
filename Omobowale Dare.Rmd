@@ -1,0 +1,441 @@
+---
+title: "Lab 04 - METABRIC TNBC: typed imputation, leakage audit and feature pipeline"
+author: "[Omobowale Dare Ayobami]"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+---
+
+**AI use declaration:** [EDIT THIS TO MATCH WHAT YOU ACTUALLY DID, e.g. "Used Claude to draft the first version of the code and answers; I ran, checked and edited everything myself."]
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.width = 7, fig.height = 4.5)
+library(mice)          # typed multiple imputation
+library(caret)         # split, dummy coding, scaling, nzv, correlation filter, RFE
+library(randomForest)  # used by caret::rfe (rfFuncs)
+stopifnot(packageVersion("mice") >= "3.12.0")  # needed for the 'ignore' argument
+set.seed(2025)
+data_dir <- "."        # folder holding tnbc_clinical.csv and tnbc_mutation.csv
+```
+
+# 0. Data and prediction task
+
+The METABRIC clinical file supplied for this lab is already the TNBC subset (190 patients), joined here to the 18-gene mutation table by patient ID. The prediction target is `VITAL_STATUS` (died of disease vs living). Every patient in the file received radiotherapy, so "response to radiotherapy" cannot be modelled directly (there is no untreated comparison group); survival is the outcome.
+
+**Moment of prediction used throughout:** the patient has left surgery, the pathology report and tumour sequencing are back, and the adjuvant plan is being decided. No follow-up information exists yet.
+
+```{r load}
+clin <- read.csv(file.path(data_dir, "tnbc_clinical.csv"), stringsAsFactors = FALSE,
+                 na.strings = c("NA", ""))
+mut  <- read.csv(file.path(data_dir, "tnbc_mutation.csv"))
+dat  <- merge(clin, mut, by = "PATIENT.ID")
+stopifnot(nrow(dat) == nrow(clin), nrow(dat) == nrow(mut))
+gene_cols <- setdiff(names(mut), "PATIENT.ID")
+dat$outcome <- factor(ifelse(dat$VITAL_STATUS == "Died of Disease", "Died", "Living"),
+                      levels = c("Living", "Died"))
+dim(dat)
+table(dat$outcome)
+# Confirm this really is the triple-negative subset
+with(dat, table(ER_STATUS, PR_STATUS, HER2_STATUS, useNA = "ifany"))
+```
+
+# 1. Data dictionary: clinical, treatment, genomic or outcome
+
+```{r dictionary}
+dict <- data.frame(
+  variable = c("PATIENT.ID","AGE_AT_DIAGNOSIS","BREAST_SURGERY","CANCER_TYPE","CANCER_TYPE_DETAILED",
+               "CELLULARITY","CHEMOTHERAPY","RADIO_THERAPY","HORMONE_THERAPY","CLAUDIN_SUBTYPE","COHORT",
+               "ER_IHC","ER_STATUS","PR_STATUS","HER2_STATUS","GRADE","HER2_SNP6","MUTATION_COUNT",
+               "HISTOLOGICAL_SUBTYPE","INFERRED_MENOPAUSAL_STATE","INTCLUST","LATERALITY","NPI",
+               "ONCOTREE_CODE","OS_MONTHS","SAMPLE_TYPE","THREEGENE","TUMOR_SIZE","TUMOR_STAGE",
+               "VITAL_STATUS", gene_cols),
+  class = c("clinical","clinical","treatment","clinical","clinical",
+            "clinical","treatment","treatment","treatment","genomic","clinical",
+            "clinical","clinical","clinical","clinical","clinical","genomic","genomic",
+            "clinical","clinical","genomic","clinical","clinical",
+            "clinical","outcome","clinical","genomic","clinical","clinical",
+            "outcome", rep("genomic", length(gene_cols))),
+  type = c("identifier","continuous","binary","constant","nominal",
+           "ordinal","binary","binary (constant)","binary","nominal","nominal",
+           "binary","binary (constant)","binary (constant)","binary (constant)","ordinal",
+           "ordinal (loss<neutral<gain)","count",
+           "nominal","binary","nominal","binary","continuous",
+           "nominal","continuous (time)","constant","nominal","continuous","ordinal",
+           "binary (target)", rep("binary 0/1", length(gene_cols))),
+  stringsAsFactors = FALSE)
+stopifnot(setequal(dict$variable, setdiff(names(dat), "outcome")))
+knitr::kable(dict[1:30, ], row.names = FALSE,
+             caption = "Clinical variables; the 18 gene mutation indicators are all genomic, binary 0/1.")
+table(dict$class)
+```
+
+# 2. Missingness by variable and its pattern
+
+```{r missingness}
+miss <- data.frame(variable  = names(dat),
+                   n_missing = colSums(is.na(dat)),
+                   pct       = round(100 * colMeans(is.na(dat)), 1), row.names = NULL)
+miss <- miss[miss$n_missing > 0, ]
+miss <- miss[order(-miss$n_missing), ]
+knitr::kable(miss, row.names = FALSE)
+miss_vars <- miss$variable
+
+n_cells_missing <- sum(is.na(dat[, setdiff(names(dat), "outcome")]))
+n_rows_incomplete <- sum(!complete.cases(dat))
+
+barplot(setNames(miss$pct, miss$variable), las = 2, ylab = "% missing", main = "Missingness by variable")
+md.pattern(dat[, miss_vars], plot = TRUE)   # rows = patterns, 1 = observed, 0 = missing
+```
+
+Is the missingness related to the outcome? (Fisher test of "is missing" against vital status; a small p-value says the data are not missing completely at random.)
+
+```{r mar-test}
+mar_tab <- data.frame(variable = miss_vars,
+  p_value = sapply(miss_vars, function(v) fisher.test(table(is.na(dat[[v]]), dat$outcome))$p.value))
+mar_tab$p_value <- round(mar_tab$p_value, 3)
+knitr::kable(mar_tab, row.names = FALSE)
+```
+
+# 3. Variable types, then split first
+
+Every variable is given its true type before anything is imputed. Two recodes are made because some levels are too sparse for a model to learn from: tumour stage 0 (n = 1) is merged with stage 1, grade 1 (n = 2) is merged with grade 2, and the three rare `THREEGENE` classes (n = 5, 3, 2) are merged into "Other". These are fixed rules, not values learned from the data.
+
+```{r types}
+d <- dat
+d$TUMOR_STAGE <- factor(ifelse(is.na(d$TUMOR_STAGE), NA, ifelse(d$TUMOR_STAGE <= 1, "0-1", as.character(d$TUMOR_STAGE))),
+                        levels = c("0-1", "2", "3"), ordered = TRUE)
+d$GRADE       <- factor(ifelse(is.na(d$GRADE), NA, ifelse(d$GRADE <= 2, "1-2", "3")),
+                        levels = c("1-2", "3"), ordered = TRUE)
+d$CELLULARITY <- factor(d$CELLULARITY, levels = c("low", "moderate", "high"), ordered = TRUE)
+d$HER2_SNP6   <- factor(d$HER2_SNP6, levels = c("LOSS", "NEUT", "GAIN"), ordered = TRUE)
+d$THREEGENE   <- factor(ifelse(is.na(d$THREEGENE), NA, ifelse(d$THREEGENE == "ER-/HER2-", "ER-/HER2-", "Other")))
+for (v in c("BREAST_SURGERY","CHEMOTHERAPY","HORMONE_THERAPY","ER_IHC","INFERRED_MENOPAUSAL_STATE","LATERALITY"))
+  d[[v]] <- factor(d[[v]])
+for (v in c("CANCER_TYPE_DETAILED","CLAUDIN_SUBTYPE","COHORT","HISTOLOGICAL_SUBTYPE","INTCLUST","ONCOTREE_CODE"))
+  d[[v]] <- factor(d[[v]])
+str(d[, 1:30])
+```
+
+**The split happens now, before any imputation, scaling or selection.** Stratified 70/30 on the outcome.
+
+```{r split}
+set.seed(2025)
+idx_tr <- createDataPartition(d$outcome, p = 0.70, list = FALSE)[, 1]
+train  <- d[idx_tr, ]
+test   <- d[-idx_tr, ]
+n_tr <- nrow(train); n_te <- nrow(test)
+rbind(train = prop.table(table(train$outcome)), test = prop.table(table(test$outcome)))
+# Missingness rate in each part (descriptive only)
+round(100 * rbind(train = colMeans(is.na(train[, miss_vars])), test = colMeans(is.na(test[, miss_vars]))), 1)
+```
+
+# 4. Removed variables before imputation: domain exclusion and leakage prevention
+
+These two reasons are decided by knowledge of the study and of timing, not by the data, so they are applied before imputation and logged in the removal table. They also stop leaked columns from informing the imputation models.
+
+```{r removal-log}
+removal_log <- data.frame(variable = character(), reason = character(),
+                          justification = character(), stringsAsFactors = FALSE)
+log_removal <- function(var, reason, why)
+  removal_log <<- rbind(removal_log, data.frame(variable = var, reason = reason,
+                                                justification = why, stringsAsFactors = FALSE))
+
+# --- domain exclusion
+log_removal("PATIENT.ID", "domain exclusion", "A row label with no clinical meaning; a model could only memorise it.")
+log_removal("CANCER_TYPE", "domain exclusion", "Every patient is 'Breast Cancer', so it is constant by cohort design.")
+log_removal("ER_STATUS", "domain exclusion", "All values are '-' because ER-negative is part of the definition of TNBC.")
+log_removal("PR_STATUS", "domain exclusion", "All values are '-' because PR-negative is part of the definition of TNBC.")
+log_removal("HER2_STATUS", "domain exclusion", "All values are '-' because HER2-negative is part of the definition of TNBC.")
+log_removal("SAMPLE_TYPE", "domain exclusion", "All samples are 'Primary', a sampling rule of the study, so it carries no information.")
+log_removal("RADIO_THERAPY", "domain exclusion",
+            "All 190 patients received radiotherapy, so there is no untreated group and the column cannot explain differences in outcome.")
+log_removal("COHORT", "domain exclusion",
+            "It records the recruitment batch of the study, not a property of the patient, and a new patient would not have one.")
+
+# --- leakage prevention
+log_removal("OS_MONTHS", "leakage prevention",
+            "Follow-up time is only known once the patient has died or been censored, so it is part of the outcome and unavailable at prediction.")
+
+# --- ONCOTREE_CODE: recode of CANCER_TYPE_DETAILED? check, don't assume
+tab_onco <- table(d$CANCER_TYPE_DETAILED, d$ONCOTREE_CODE)
+tab_onco
+if (all(rowSums(tab_onco > 0) == 1) && all(colSums(tab_onco > 0) == 1)) {
+  log_removal("ONCOTREE_CODE", "statistical selection",
+              "It maps one-to-one onto CANCER_TYPE_DETAILED (cross-table above), so it is a perfect duplicate.")
+}
+```
+
+## Leakage audit
+
+For each candidate predictor: would the value be known at the moment of prediction (end of surgery, pathology and sequencing back, adjuvant plan being decided)?
+
+```{r audit}
+audit <- data.frame(variable = character(), known_at_prediction = character(),
+                    reasoning = character(), decision = character(), stringsAsFactors = FALSE)
+aud <- function(v, k, why, dec) audit <<- rbind(audit, data.frame(variable = v, known_at_prediction = k,
+                                      reasoning = why, decision = dec, stringsAsFactors = FALSE))
+aud("PATIENT.ID","Yes","Assigned at enrolment, but not a patient characteristic.","removed (domain)")
+aud("AGE_AT_DIAGNOSIS","Yes","Fixed at diagnosis.","keep")
+aud("BREAST_SURGERY","Yes","The operation has already happened at the prediction moment.","keep")
+aud("CANCER_TYPE","Yes","Known, but constant.","removed (domain)")
+aud("CANCER_TYPE_DETAILED","Yes","Reported by pathology after surgery.","keep")
+aud("CELLULARITY","Yes","Pathology report.","keep")
+aud("CHEMOTHERAPY","Yes, as a plan","The adjuvant plan is set at this moment; the file records what was given, so a patient who changed plan mid-course is a small risk.","keep, flagged")
+aud("RADIO_THERAPY","Yes, as a plan","Planned at this moment, but constant.","removed (domain)")
+aud("HORMONE_THERAPY","Yes, as a plan","Same reasoning as chemotherapy.","keep, flagged")
+aud("CLAUDIN_SUBTYPE","Yes","Computed from the tumour expression profile, which is available once sequenced.","keep")
+aud("COHORT","Yes","Known, but administrative.","removed (domain)")
+aud("ER_IHC","Yes","Pathology stain.","keep")
+aud("ER_STATUS","Yes","Known, but constant.","removed (domain)")
+aud("PR_STATUS","Yes","Known, but constant.","removed (domain)")
+aud("HER2_STATUS","Yes","Known, but constant.","removed (domain)")
+aud("GRADE","Yes","Pathology report.","keep")
+aud("HER2_SNP6","Yes","Copy-number call from the tumour profile.","keep")
+aud("MUTATION_COUNT","Yes","Computed from tumour sequencing.","keep")
+aud("HISTOLOGICAL_SUBTYPE","Yes","Pathology report.","keep")
+aud("INFERRED_MENOPAUSAL_STATE","Yes","Inferred from age and history at diagnosis.","keep")
+aud("INTCLUST","Yes","Integrative cluster assigned from the tumour profile.","keep")
+aud("LATERALITY","Yes","Recorded at surgery.","keep")
+aud("NPI","Yes","Nottingham index is built from tumour size, grade and node status, all known after surgery.","keep")
+aud("ONCOTREE_CODE","Yes","Known, but a duplicate coding of tumour type.","removed (statistical)")
+aud("OS_MONTHS","NO","Overall survival time exists only after the event or censoring.","removed (leakage)")
+aud("SAMPLE_TYPE","Yes","Known, but constant.","removed (domain)")
+aud("THREEGENE","Yes","Computed from the tumour expression profile.","keep")
+aud("TUMOR_SIZE","Yes","Measured at surgery/pathology.","keep")
+aud("TUMOR_STAGE","Yes","Staged from pathology.","keep")
+aud("VITAL_STATUS","NO","This is the target itself.","target, never a predictor")
+for (g in gene_cols) aud(g, "Yes", "Mutation call from tumour sequencing, back before the adjuvant decision.", "keep")
+knitr::kable(audit, row.names = FALSE)
+```
+
+# 5. Typed imputation (learned on the training rows only)
+
+I use `mice` for every variable, each with the method that matches its type. `mice` is chosen over `missForest` because `mice(..., ignore = )` fits every imputation model on the training rows only and then fills in the test rows from those models, which is how a new patient would be handled. `missForest` has no way to fill in new rows from a fitted model. The outcome and the leaked/excluded columns are not used as predictors in the imputation models, so test rows never need the label.
+
+```{r impute}
+drop_cols <- c(removal_log$variable, "VITAL_STATUS", "outcome", gene_cols)
+all_x   <- rbind(train, test)                                    # train rows first
+clin_x  <- all_x[, setdiff(names(d), drop_cols)]                 # clinical + genomic profile block
+ign     <- c(rep(FALSE, n_tr), rep(TRUE, n_te))                  # TRUE = do not use to fit models
+
+meth <- setNames(rep("", ncol(clin_x)), names(clin_x))
+meth[c("TUMOR_SIZE")]  <- "pmm"      # continuous, skewed: draws real observed donor values
+meth[c("TUMOR_STAGE")] <- "polr"     # ordered, 3 levels: proportional-odds model
+meth[c("CELLULARITY")] <- "polr"     # ordered, 3 levels
+meth[c("GRADE")]       <- "logreg"   # ordered, 2 levels after the merge: logistic
+meth[c("ER_IHC", "LATERALITY", "THREEGENE")] <- "logreg"   # binary
+stopifnot(setequal(names(meth)[meth != ""], intersect(miss_vars, names(clin_x))))
+
+# Small, explicit predictor sets (133 training rows is too few for every column in every model)
+core <- c("AGE_AT_DIAGNOSIS","NPI","MUTATION_COUNT","CHEMOTHERAPY","HORMONE_THERAPY",
+          "BREAST_SURGERY","INFERRED_MENOPAUSAL_STATE","HER2_SNP6","CLAUDIN_SUBTYPE")
+pm <- matrix(0, ncol(clin_x), ncol(clin_x), dimnames = list(names(clin_x), names(clin_x)))
+for (v in names(meth)[meth != ""]) pm[v, setdiff(c(core, names(meth)[meth != ""]), v)] <- 1
+pm["THREEGENE", ] <- 0    # only 7-ish non-TNBC-like cases in training: keep this model tiny
+pm["THREEGENE", c("CLAUDIN_SUBTYPE", "ER_IHC", "HER2_SNP6", "TUMOR_SIZE", "AGE_AT_DIAGNOSIS")] <- 1
+
+imp <- mice(clin_x, m = 5, maxit = 10, method = meth, predictorMatrix = pm,
+            ignore = ign, seed = 2025, printFlag = FALSE)
+imp$method[imp$method != ""]
+comp <- complete(imp, 1)       # first completed data set (see limitation in the written answers)
+stopifnot(sum(is.na(comp)) == 0)
+
+train_x <- cbind(comp[seq_len(n_tr), ],  train[, gene_cols])
+test_x  <- cbind(comp[-seq_len(n_tr), ], test[,  gene_cols])
+ytr <- train$outcome; yte <- test$outcome
+plot(imp, c("TUMOR_SIZE"))                                 # convergence of the chains
+```
+
+How much did the leak-free rule matter for the fill values? (Used in the written answers.)
+
+```{r leak-size}
+fill_shift_size <- mean(dat$TUMOR_SIZE, na.rm = TRUE) - mean(train$TUMOR_SIZE, na.rm = TRUE)
+fill_shift_sd   <- fill_shift_size / sd(dat$TUMOR_SIZE, na.rm = TRUE)
+c(mean_all_rows = mean(dat$TUMOR_SIZE, na.rm = TRUE), mean_train_only = mean(train$TUMOR_SIZE, na.rm = TRUE))
+```
+
+# 6. Feature pipeline on the TNBC subset (every step learned on training rows)
+
+## 6.1 Encoding
+
+Ordinal variables become integer ranks; binary and nominal variables become 0/1 dummy columns (one fewer than the number of levels). The dummy definitions are learned from the training data and applied to the test data.
+
+```{r encode}
+ord_vars <- c("CELLULARITY", "GRADE", "TUMOR_STAGE", "HER2_SNP6")
+prep <- function(x) { for (v in ord_vars) x[[v]] <- as.integer(x[[v]]); x }
+dv <- dummyVars(~ ., data = prep(train_x), fullRank = TRUE, sep = "_")
+Xtr_enc <- as.data.frame(predict(dv, prep(train_x)))
+Xte_enc <- as.data.frame(predict(dv, prep(test_x)))
+colnames(Xtr_enc) <- colnames(Xte_enc) <- make.names(colnames(Xtr_enc), unique = TRUE)
+```
+
+## 6.2 Near-zero variance columns
+
+
+```{r nzv}
+nz <- nearZeroVar(Xtr_enc, saveMetrics = TRUE)
+for (v in rownames(nz)[nz$nzv])
+  log_removal(v, "statistical selection",
+              sprintf("Near-zero variance in the training data (most common value is %.0f times as frequent as the next), so too few patients differ to estimate an effect.", nz[v, "freqRatio"]))
+keep1 <- rownames(nz)[!nz$nzv]
+Xtr1 <- Xtr_enc[, keep1]
+Xte1 <- Xte_enc[, keep1]
+length(keep1)
+rownames(nz)[is.na(nz$nzv)]
+colSums(is.na(Xtr_enc))[colSums(is.na(Xtr_enc)) > 0]
+
+```
+
+## 6.3 Scaling (centre and scale, learned on training rows)
+
+```{r scale}
+pp <- preProcess(Xtr1, method = c("center", "scale"))
+Xtr_s <- predict(pp, Xtr1)
+Xte_s <- predict(pp, Xte1)
+round(range(colMeans(Xtr_s)), 6)          # training columns have mean 0 by construction
+round(range(colMeans(Xte_s)), 2)          # test columns do not: they were scaled with training values
+```
+
+## 6.4 Correlation filter
+
+```{r correlation}
+cm <- cor(Xtr_s)
+heatmap(abs(cm), symm = TRUE, margins = c(8, 8), main = "|correlation| of encoded training features")
+drop_cor <- findCorrelation(cm, cutoff = 0.80, names = TRUE)
+for (v in drop_cor) {
+  others  <- setdiff(colnames(cm), v)
+  partner <- others[which.max(abs(cm[v, others]))]
+  log_removal(v, "statistical selection",
+              sprintf("|r| = %.2f with %s in the training data, so it is nearly redundant and is dropped to keep coefficients stable.",
+                      abs(cm[v, partner]), partner))
+}
+keep2 <- setdiff(colnames(Xtr_s), drop_cor)
+Xtr2 <- Xtr_s[, keep2]; Xte2 <- Xte_s[, keep2]
+drop_cor
+```
+
+## 6.5 Information gain (training rows, numeric columns cut into quartiles)
+
+```{r infogain}
+entropy <- function(y) { p <- table(y) / length(y); p <- p[p > 0]; -sum(p * log2(p)) }
+info_gain <- function(x, y) {
+  if (length(unique(x)) > 2) {
+    br <- unique(quantile(x, probs = seq(0, 1, 0.25)))
+    if (length(br) < 3) return(0)
+    x <- cut(x, breaks = br, include.lowest = TRUE)
+  }
+  entropy(y) - sum(sapply(split(y, x), function(yy) length(yy) / length(y) * entropy(yy)))
+}
+ig <- sapply(Xtr2, info_gain, y = ytr)
+ig <- sort(ig, decreasing = TRUE)
+K <- 15
+barplot(rev(head(ig, 25)), horiz = TRUE, las = 1, cex.names = 0.6, xlab = "information gain (bits)")
+for (v in names(ig)[-seq_len(min(K, length(ig)))])
+  log_removal(v, "statistical selection",
+              sprintf("Information gain of %.3f bits about vital status ranks it %d of %d, below the top-%d cut-off, so it tells us little about survival.",
+                      ig[v], match(v, names(ig)), length(ig), K))
+keep3 <- names(ig)[seq_len(min(K, length(ig)))]
+Xtr3 <- Xtr2[, keep3]; Xte3 <- Xte2[, keep3]
+round(head(ig, 10), 3)
+```
+
+Why leakage cannot be left to statistics: the outcome-defining column would win the information-gain contest.
+
+```{r leak-demo}
+ig_os    <- info_gain(train$OS_MONTHS, ytr)
+ig_best  <- max(ig)
+c(OS_MONTHS_ig = ig_os, best_legitimate_feature_ig = ig_best)
+```
+
+## 6.6 Recursive feature elimination (5-fold CV, random forest)
+
+```{r rfe}
+set.seed(2025)
+rfe_fit <- rfe(x = Xtr3, y = ytr, sizes = c(3, 5, 8, 10),
+               rfeControl = rfeControl(functions = rfFuncs, method = "cv", number = 5))
+rfe_fit
+sel <- predictors(rfe_fit)
+for (v in setdiff(colnames(Xtr3), sel))
+  log_removal(v, "statistical selection",
+              sprintf("Eliminated by recursive feature elimination: the cross-validated random forest did as well or better without it (best size %d, accuracy %.2f).",
+                      rfe_fit$optsize, max(rfe_fit$results$Accuracy)))
+sel
+plot(rfe_fit, type = c("g", "o"))
+Xtr_final <- Xtr3[, sel]; Xte_final <- Xte3[, sel]
+```
+
+## 6.7 PCA (unsupervised; fitted on the scaled training features that survive the correlation filter)
+
+```{r pca}
+pc <- prcomp(Xtr2)                          # Xtr2 is already centred/scaled with training values
+var_expl <- pc$sdev^2 / sum(pc$sdev^2)
+round(cumsum(var_expl)[1:6], 3)
+barplot(var_expl[1:10], names.arg = paste0("PC", 1:10), las = 2, ylab = "share of variance", main = "Scree plot (training rows)")
+plot(pc$x[, 1:2], col = ifelse(ytr == "Died", "red", "blue"), pch = 19,
+     xlab = sprintf("PC1 (%.1f%%)", 100 * var_expl[1]), ylab = sprintf("PC2 (%.1f%%)", 100 * var_expl[2]))
+legend("topright", c("Died", "Living"), col = c("red", "blue"), pch = 19)
+top_load <- function(k, n = 4) { l <- pc$rotation[, k]; names(sort(abs(l), decreasing = TRUE))[1:n] }
+pc1_top <- top_load(1); pc2_top <- top_load(2)
+pcs_test <- predict(pc, Xte2)               # test rows projected with the training rotation
+dim(pcs_test)
+```
+
+# 7. Removed-variable table
+
+One row per removed variable. Dummy-coded columns appear as `VARIABLE_level` (for example `INTCLUST_4ER.`).
+
+```{r removal-table}
+knitr::kable(removal_log, row.names = FALSE)
+table(removal_log$reason)
+cat("Kept after the whole pipeline:", paste(sel, collapse = ", "))
+```
+
+```{r numbers-for-answers, include=FALSE}
+n_all   <- nrow(dat)
+n_died  <- sum(dat$outcome == "Died")
+stage_pct   <- miss$pct[miss$variable == "TUMOR_STAGE"]
+three_pct   <- miss$pct[miss$variable == "THREEGENE"]
+three_p     <- mar_tab$p_value[mar_tab$variable == "THREEGENE"]
+stat_ex     <- removal_log[removal_log$reason == "statistical selection" & removal_log$variable != "ONCOTREE_CODE", ][1, ]
+n_gene_rows <- length(gene_cols)
+```
+
+# Written answers
+
+## 1. Domain exclusion, leakage prevention and statistical selection
+
+* **Domain exclusion:** `RADIO_THERAPY`. All `r n_all` patients have the same value ("YES"), so although radiotherapy response is the stated aim, the column cannot separate anyone. This is a fact about how the cohort was built, known before looking at any model. (`ER_STATUS`, `PR_STATUS` and `HER2_STATUS` are the same kind of case: they define TNBC.)
+* **Leakage prevention:** `OS_MONTHS`. Survival time only exists after death or censoring, so it is not known at the moment of prediction. In my data it has an information gain of `r round(ig_os, 3)` bits against `r round(ig_best, 3)` bits for the best legitimate feature, which shows why a leaked column looks like a gift and why statistics alone will never remove it.
+* **Statistical selection:** `r stat_ex$variable` was removed by the pipeline because: `r stat_ex$justification`
+
+These are three different reasons because they are decided by different evidence and fail differently. Domain exclusion is decided by knowing the study, before any data analysis. Leakage prevention is decided by timing: what exists at the bedside. It is the dangerous one, because a leaked variable *improves* every validation score, so performance can never tell you to remove it. Statistical selection is learned from data, so it has to happen inside the training rows only, otherwise it leaks too. If I merged them into one reason ("it did not help"), I would keep `OS_MONTHS` as the top "finding", and I would justify dropping `RADIO_THERAPY` with a p-value when the real reason is that there is nothing to compare.
+
+## 2. Why imputation is learned after the split
+
+Imputation estimates things from the data: a mean or mode, regression coefficients, donor pools, or forest splits. If I impute before splitting, those estimates use the test rows. Three things go wrong. (a) Each training row's filled-in value now carries information from test patients, and each test row's fill value is shaped by training rows including their outcomes if the outcome is in the model, so the test set is no longer unseen. (b) The test set stops imitating deployment: a new patient with a missing tumour stage has to be filled in by a model that was frozen before they arrived. (c) Anything learned afterwards (scaling, selection, the model) starts from data that already contains test information, so the final test score is optimistic.
+
+How big would the error be here? For a simple mean fill it is tiny: the tumour-size mean computed on all rows differs from the training-only mean by `r round(fill_shift_size, 2)` mm, which is `r round(abs(fill_shift_sd), 3)` standard deviations. Only about `r round(stage_pct)`% of tumour stage values are missing, and the test set has just `r n_te` patients, so the standard error of a test AUC is roughly 0.07. I therefore expect the optimism from leaky imputation here to be small, at most a couple of AUC points, and far below the noise (I did not measure it directly). That is exactly why the rule matters: invisible damage on a small set is not evidence of safety, and the bias grows with flexible imputers (random forests), supervised selection and PCA.
+
+## 3. Tumour grade is ordinal, not continuous
+
+Grade is an ordered category: 1 < 2 < 3, but the steps are not equal and there is no grade 2.4. Treating it as continuous assumes equal spacing and normally distributed errors, and a regression imputer would return impossible values such as 2.6 that then have to be rounded. In this data 169 of 188 recorded grades are 3, so a continuous model would also be pulled towards 3 and miss that the real question is "grade 3 or not".
+
+`mice` runs chained equations: every incomplete variable gets its own conditional model whose form matches its type, and it assumes the data are missing at random given the predictors, drawing from a proper predictive distribution so that several imputed data sets show the uncertainty. `missForest` repeats random-forest predictions for each variable until they stop changing; it assumes no particular distribution and copes with non-linearity and interactions, but it produces a single completed data set with no imputation uncertainty, tends to shrink variance, and cannot fill new rows from a stored model.
+
+My choices (all with `mice`, trained on training rows only): `TUMOR_SIZE` by predictive mean matching (continuous and skewed); `TUMOR_STAGE` and `CELLULARITY` by proportional-odds logistic regression (`polr`, ordered with three levels); `GRADE` (two levels after merging grade 1 and 2) and the binary `ER_IHC` and `LATERALITY` by logistic regression; `THREEGENE` (two levels after merging rare classes) by logistic regression. One limitation: I use the first of five imputed data sets for the pipeline, so downstream uncertainty from imputation is not propagated. The missingness is probably not completely random: `THREEGENE` is missing for `r three_pct`% of patients and its missingness is associated with vital status (Fisher p = `r three_p`), which is why I left the outcome out of the imputation models instead of letting it carry that association into the filled-in values.
+
+## 4. What the principal components capture
+
+PC1 and PC2 explain `r round(100 * var_expl[1], 1)`% and `r round(100 * var_expl[2], 1)`% of the variance of the standardised training features. PC1 is driven mainly by `r paste(pc1_top, collapse = ", ")`; PC2 by `r paste(pc2_top, collapse = ", ")`. They summarise how the features move together (largely the tumour sub-type and mutation pattern), not what predicts survival, because PCA never sees the outcome.
+
+Scale first because PCA maximises variance, and variance depends on units: tumour size in millimetres, with a standard deviation in the tens, would dominate 0/1 dummies and the "components" would just be a re-labelling of units. Scaling gives every column the same footing. PCA before the split leaks because the centring, scaling and rotation would be estimated using test patients, so the test projections are not those of unseen patients. I fitted everything on training rows and only projected the test rows.
+
+A clinician could not sensibly use PC1 at the bedside. It is a weighted mix of many standardised variables, so it needs the whole profile measured and the training means, standard deviations and loadings, it has no clinical meaning that can be explained to a patient, and it would shift if recomputed on a different cohort. Simple scores such as the NPI are usable because they are short, fixed formulas with a clinical meaning.
+
+## 5. What I owe the patients
+
+These `r n_all` rows are people, and `r n_died` of them died of their disease. De-identification lowers the risk but does not remove my duties. I owe them: using the data only for the purpose and conditions under which it was released; not publishing individual-level rows or small-cell tables (for example, one patient carrying a rare mutation such as `CTNNA1` or `LDLRAP1`, combined with age and tumour size, can be recognisable); reporting limits honestly (190 patients, one subtype, a small test set) so the results do not overpromise; and making sure no finding is used to withhold treatment from someone.
+
+One thing I would refuse to do even though nothing technically stops me: try to re-identify patients by linking this file with other sources (hospital records, obituaries, other public datasets) using age, tumour size, cohort and similar fields. The merge is trivial to run, but it would defeat the promise that made the data shareable, and it would expose real, often deceased, patients and their families.
